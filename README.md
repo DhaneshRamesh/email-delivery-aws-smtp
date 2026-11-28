@@ -1,6 +1,6 @@
 # Email Delivery Platform Starter
 
-Production-ready FastAPI backend scaffold for a multi-tenant email delivery platform similar to Mailchimp. It integrates FastAPI, SQLAlchemy (SQLite by default for local testing, PostgreSQL-ready for production), Alembic, Redis + RQ, AWS SES, templated emails, and a growing set of operational endpoints. The repository includes a Dockerfile, GitHub Actions workflow, and migration scaffolding so you can containerize, deploy, and evolve the service quickly.
+Production-ready FastAPI backend scaffold for a multi-tenant email delivery platform similar to Mailchimp. It integrates FastAPI, SQLAlchemy (PostgreSQL-ready for development and production), Alembic, Redis + RQ, AWS SES, templated emails, and a growing set of operational endpoints. The repository includes a Dockerfile, GitHub Actions workflow, and migration scaffolding so you can containerize, deploy, and evolve the service quickly.
 
 This document is intentionally verbose and comprehensive. It is a practical runbook that explains what the system does, how to run it locally, how to deploy it to AWS, and how to operate and extend it safely.
 
@@ -38,7 +38,7 @@ This document is intentionally verbose and comprehensive. It is a practical runb
 
 ## Features
 - FastAPI application with modular routers, CORS, startup hooks, and health checks
-- SQLAlchemy models + database connection handling via `DATABASE_URL` (SQLite for local, PostgreSQL recommended for production)
+- SQLAlchemy models + database connection handling via `DATABASE_URL` (PostgreSQL)
 - Alembic migrations (initial schema plus suppression list) ready to apply and extend
 - AWS SES helper with reusable boto3 client
 - Redis-backed queues (RQ) with worker + scheduler utilities, plus a campaign runner
@@ -51,7 +51,7 @@ This document is intentionally verbose and comprehensive. It is a practical runb
 ## Architecture
 - **API Layer (FastAPI)**: Defines HTTP routes for tenants, campaigns, subscribers, domains, email logs, suppression, admin triggers, and event webhooks. Uses Pydantic models for validation and response shaping.
 - **Service Layer**: SESService for email delivery, CampaignService for campaign validation and enqueueing helpers. Keeps business logic separate from routes.
-- **Persistence Layer**: SQLAlchemy ORM models mapped to PostgreSQL/SQLite. Session handling provided via dependency injection.
+- **Persistence Layer**: SQLAlchemy ORM models mapped to PostgreSQL. Session handling provided via dependency injection.
 - **Queue Layer**: Redis + RQ. Worker runs `process_email_job` for single sends and `_run_campaign_job` for bulk campaign sends. Scheduler optional.
 - **Migrations**: Alembic tracks schema evolution. Initial migration plus suppression list addition; future changes via `alembic revision --autogenerate`.
 - **Infrastructure Glue**: Dockerfile for containerization; GitHub Actions workflow to build/test/push image and force ECS deploy; env-driven configuration for cloud portability.
@@ -78,7 +78,7 @@ Copy `.env.example` to `.env` and set:
 - `SNS_SKIP_SIGNATURE_VERIFICATION` – allow skipping verification in development only
 - `SNS_SIGNATURE_TIMEOUT_SECONDS` – timeout for SNS cert fetch and confirmation
 - `SES_SENDER_EMAIL` – verified sender in SES (e.g., `no-reply@chachamailer.com`)
-- `ALLOWED_ORIGINS` – comma-separated CORS origins
+- `ALLOWED_ORIGINS` – CORS origins (recommended format: JSON array, e.g. `["http://localhost","http://localhost:3000"]`)
 - `RATE_LIMIT_PER_MINUTE` – simple in-memory rate limit for the send-test endpoint
 
 Notes:
@@ -137,7 +137,7 @@ pytest
 ### Local validation checklist
 - Redis running locally (`redis-cli ping` → PONG).
 - `.env` present with `AWS_REGION_NAME=ap-southeast-2` and optional AWS credentials removed if unused.
-- API and worker start without errors (`uvicorn ...` and `python -m src.queue.worker`).
+- API and worker start without errors (`uvicorn ...` and `python3 -m src.queue.worker`).
 - `/send/send-test` with `{"enqueue": true}` returns a job ID and the worker logs a send attempt.
 
 ## macOS Local Development (RQ Worker)
@@ -165,7 +165,7 @@ alembic upgrade head
 - **API**: `uvicorn src.api.app:app --host 0.0.0.0 --port 8000`
 - **Streamlit UI (internal)**: `streamlit run src/internal_ui/streamlit_app.py --server.address 0.0.0.0 --server.port 8501`
 - **Streamlit API base**: set `API_BASE_URL` (default `http://127.0.0.1:8000`)
-- **Worker (recommended)**: `python -m src.queue.run_worker`
+- **Worker (recommended)**: `python3 -m src.queue.worker`
 - **Worker (raw rq)**: `rq worker --url redis://127.0.0.1:6379/0 emails`
 - **Scheduler** (optional): `python -m src.queue.scheduler`
 - **Health**: `GET /health`
@@ -196,7 +196,7 @@ Streamlit run examples:
 
 ## API Surface
 - Base URL (local dev): `http://localhost:8000`
-- Base URL (EC2 sandbox): `http://3.25.176.145:8000`
+- Base URL (EC2 sandbox): `http://<EC2_PUBLIC_IP>:8000`
 - Health: `GET /health`
 - Tenants: `POST /tenants`, `GET /tenants`, `GET /tenants/{id}`, `PATCH /tenants/{id}`, `DELETE /tenants/{id}`
 - Domains: `GET /domains/status`, `POST /domains/request-verification`, `PATCH /domains/mark-verified`
@@ -277,7 +277,6 @@ docker build -t email-delivery .
 docker run --env-file .env -p 8000:8000 email-delivery
 ```
 Notes:
-- Mount `-v $(pwd)/data:/app/data` to persist SQLite.
 - In ECS, supply env vars via task definition; avoid shipping `.env`.
 - The Dockerfile installs build-essential/libpq-dev for psycopg wheels.
 
@@ -308,7 +307,7 @@ Workflow: `.github/workflows/docker-deploy.yml`
    - Run `alembic upgrade head` once per environment (in a one-off task or CI job) before starting services
 5) **Deploy services**
    - API service: run uvicorn command from Dockerfile
-   - Worker service: run `python -m src.queue.worker` (separate task/service)
+   - Worker service: run `python3 -m src.queue.worker` (separate task/service)
    - Scheduler (optional): `python -m src.queue.scheduler`
 6) **Networking**
    - Place RDS/Redis in private subnets; allow ECS tasks security group to reach them
@@ -317,7 +316,7 @@ Workflow: `.github/workflows/docker-deploy.yml`
    - Task role with SES send permissions; least privilege to SNS if posting; CloudWatch logs
 
 ## Production on ECS (Fargate)
-- Use two task definitions (see `deploy/ecs/taskdef-api.json` and `deploy/ecs/taskdef-worker.json`): API runs uvicorn; worker runs `python -m src.queue.worker`. Each task definition uses its own Task Role (e.g., backend-role vs worker-role). Region: `ap-southeast-2`.
+- Use two task definitions (see `deploy/ecs/taskdef-api.json` and `deploy/ecs/taskdef-worker.json`): API runs uvicorn; worker runs `python3 -m src.queue.worker`. Each task definition uses its own Task Role (e.g., backend-role vs worker-role). Region: `ap-southeast-2`.
 - Task Execution Role: only for ECR image pulls and CloudWatch Logs. Task Role: runtime permissions (SES, SNS, etc.). Do not grant app permissions to the execution role.
 - Credentials: do **not** set `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` in ECS; rely on the Task Role so boto3 uses the default credential provider chain.
 - Required env (both containers): `APP_NAME`, `ENVIRONMENT`, `API_VERSION`, `AWS_REGION_NAME=ap-southeast-2`, `DATABASE_URL` (secret), `REDIS_URL` (secret), `SES_SENDER_EMAIL` (secret/parameter). API-only extras: `ALLOWED_ORIGINS`, `RATE_LIMIT_PER_MINUTE` as needed.
